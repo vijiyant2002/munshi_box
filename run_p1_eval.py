@@ -2,174 +2,267 @@ import os
 import re
 import time
 import tracemalloc
+from pathlib import Path
+from typing import Optional
+
+import jiwer
 import pandas as pd
 import whisper
-import jiwer
-from rapidfuzz import fuzz
-from dotenv import load_dotenv
 from openai import OpenAI
 from pydantic import BaseModel
+from rapidfuzz import fuzz
 
-# ==========================================
-# 1. PATHS MATCHING YOUR MUNSHI-BOX FOLDER
-# ==========================================
-EXCEL_FILE = "SEGMENTS_P1.csv"
-AUDIO_FOLDER = os.path.join("Segments", "Segments_P1")
-OUTPUT_CSV = "exp1_p1_whisper_gpt4omini.csv"
-WHISPER_SIZE = "small"       # Options: tiny, base, small, medium
-LLM_MODEL = "gpt-4o-mini"
 
-# ==========================================
-# 2. SETUP & HELPER FUNCTIONS
-# ==========================================
-load_dotenv()
-client = OpenAI()
-
-class LedgerItem(BaseModel):
+# ---------------------------------------------------------------------------
+# Data Schema (for OpenAI Structured Outputs)
+# ---------------------------------------------------------------------------
+class TransactionExtraction(BaseModel):
     item_name: str
-    quantity: float
-    price: float
-    total_price: float
+    quantity: Optional[float] = None
+    price: Optional[float] = None
+    total_price: Optional[float] = None
+    confirmation_text: str
 
-def clean_for_comparison(text) -> str:
-    """Lowercases text, removes bracketed hints like (55), and strips punctuation."""
+
+# ---------------------------------------------------------------------------
+# 1. Configuration
+# ---------------------------------------------------------------------------
+def get_config() -> dict:
+    """Centralizes all file paths and model settings in one place."""
+    return {
+        "csv_path": Path("SEGMENTS_P1.csv"),
+        "audio_dir": Path("Segments/Segments_P1"),
+        "output_excel": Path("exp1_p1_whisper_gpt4omini.xlsx"),
+        "output_csv": Path("exp1_p1_whisper_gpt4omini.csv"),
+        "whisper_model": "small",
+        "llm_model": "gpt-4o-mini",
+        "audio_extensions": (".mp3", ".wav", ".m4a", ".ogg"),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 2. Text & File Helper Functions
+# ---------------------------------------------------------------------------
+def normalize_text(text: object) -> str:
+    """Lowercases text, removes bracketed notes like (55), and strips punctuation."""
     if pd.isna(text):
         return ""
-    text = re.sub(r"\([^)]*\)", "", str(text))
-    text = re.sub(r"[^\w\s]", "", text.lower())
-    return " ".join(text.split())
+    cleaned = str(text).lower()
+    cleaned = re.sub(r"\([^)]*\)", "", cleaned)
+    cleaned = re.sub(r"[^\w\s]", "", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
 
-def find_audio_file(folder: str, base_name: str):
-    """Finds seg1_p1.mp3 (or .wav / .m4a) inside Segments/Segments_P1."""
-    for ext in [".mp3", ".wav", ".m4a", ".ogg"]:
-        candidate = os.path.join(folder, base_name + ext)
-        if os.path.exists(candidate):
+
+def parse_number(value: object) -> Optional[float]:
+    """Safely converts a CSV cell into a float; returns None for blanks or '?'."""
+    if pd.isna(value):
+        return None
+    text = str(value).strip()
+    if text in ("", "?"):
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def find_audio_file(audio_dir: Path, segment_id: str, extensions: tuple) -> Optional[Path]:
+    """Finds the matching audio file (e.g., seg1_p1.mp3) for a given segment ID."""
+    for ext in extensions:
+        candidate = audio_dir / f"{segment_id}{ext}"
+        if candidate.exists():
             return candidate
-    direct = os.path.join(folder, base_name)
-    return direct if os.path.exists(direct) else None
+    return None
 
-# ==========================================
-# 3. LOAD EXCEL & WHISPER MODEL
-# ==========================================
-print(f"1. Reading {EXCEL_FILE}...")
-df = pd.read_csv(EXCEL_FILE)
 
-# Skip the 'grand_total' summary row and blank rows
-df = df[df["audio_file"].notna()]
-df = df[~df["audio_file"].astype(str).str.lower().str.contains("grand_total")]
+# ---------------------------------------------------------------------------
+# 3. Data Loading & Model Initialization
+# ---------------------------------------------------------------------------
+def load_gold_standard(csv_path: Path) -> pd.DataFrame:
+    """Reads the gold-standard CSV and drops blank or 'grand_total' summary rows."""
+    df = pd.read_csv(csv_path)
+    first_col = df.columns[0]
+    df = df.dropna(subset=[first_col])
+    df = df[~df[first_col].astype(str).str.lower().str.contains("grand_total")]
+    return df.reset_index(drop=True)
 
-print(f"2. Loading Whisper ({WHISPER_SIZE}) model...")
-asr_model = whisper.load_model(WHISPER_SIZE)
 
-results = []
+def init_models(whisper_model_name: str) -> tuple:
+    """Loads the local Whisper model and initializes the OpenAI client."""
+    print(f"Loading Whisper '{whisper_model_name}' model...")
+    asr_model = whisper.load_model(whisper_model_name)
+    llm_client = OpenAI()  # reads OPENAI_API_KEY from environment
+    return asr_model, llm_client
 
-# ==========================================
-# 4. RUN EACH AUDIO SEGMENT & GRADE IT
-# ==========================================
-for idx, row in df.iterrows():
-    seg_name = str(row["audio_file"]).strip()
-    audio_path = find_audio_file(AUDIO_FOLDER, seg_name)
 
-    if not audio_path:
-        print(f"  [!] Missing audio file for {seg_name} in {AUDIO_FOLDER} — skipping")
-        continue
+# ---------------------------------------------------------------------------
+# 4. Core AI Inference (ASR + LLM Extraction & Confirmation)
+# ---------------------------------------------------------------------------
+def transcribe_audio(asr_model, audio_path: Path) -> str:
+    """Runs Whisper speech-to-text on a single audio file."""
+    result = asr_model.transcribe(str(audio_path))
+    return result["text"].strip()
 
-    print(f"  Processing {seg_name} ({audio_path})...")
-    tracemalloc.start()
 
-    # Step A: Whisper listens to audio
-    t0 = time.perf_counter()
-    asr_out = asr_model.transcribe(audio_path)
-    ai_transcript = asr_out["text"].strip()
-    asr_ms = (time.perf_counter() - t0) * 1000
-
-    # Step B: GPT-4o-mini extracts structured fields
-    t1 = time.perf_counter()
-    completion = client.beta.chat.completions.parse(
-        model=LLM_MODEL,
-        temperature=0.0,
-        messages=[
-            {
-                "role": "system",
-                "content": (
-                    "You are an Indian shopkeeper ledger assistant. Extract 4 fields from Hinglish speech: "
-                    "item_name (in lowercase English, e.g., 'calculator', 'battery cell', 'stick notes'), "
-                    "quantity (number), price (unit price in INR), and total_price (quantity * price). "
-                    "Handle Hindi numbers (e.g., bara=12, pachpan=55, ek so pethis=135, "
-                    "char hazar no so ninanawe=4999) and speaker self-corrections (e.g., 'pethis nahi pachpan' -> 55)."
-                ),
-            },
-            {"role": "user", "content": ai_transcript},
-        ],
-        response_format=LedgerItem,
+def extract_transaction(
+    llm_client: OpenAI, llm_model: str, transcript: str
+) -> tuple:
+    """Extracts structured fields and a confirmation message using OpenAI."""
+    system_prompt = (
+        "You extract retail transaction fields from Hinglish/Hindi-English speech transcripts. "
+        "Handle self-corrections (always use the final corrected value) and return exact numbers only. "
+        "If a field is not mentioned, return null. "
+        "Also generate a concise 'confirmation_text' sentence that a voice assistant would read back "
+        "to the shopkeeper to confirm the recorded item, quantity, price, and total."
     )
-    ai_fields = completion.choices[0].message.parsed
-    llm_ms = (time.perf_counter() - t1) * 1000
+    response = llm_client.beta.chat.completions.parse(
+        model=llm_model,
+        messages=[
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": f"Transcript: {transcript}"},
+        ],
+        response_format=TransactionExtraction,
+        temperature=0,
+    )
+    parsed = response.choices[0].message.parsed
+    raw_llm_json = response.choices[0].message.content or ""
+    return parsed, raw_llm_json
 
+
+# ---------------------------------------------------------------------------
+# 5. Grading / Metric Calculation
+# ---------------------------------------------------------------------------
+def numbers_match(
+    pred: Optional[float], gold: Optional[float], tol: float = 0.01
+) -> Optional[int]:
+    """Returns 1 if numbers match within tolerance, 0 if not, or None if gold is missing."""
+    if gold is None:
+        return None
+    if pred is None:
+        return 0
+    return int(abs(pred - gold) <= tol)
+
+
+def evaluate_prediction(
+    row: pd.Series, ai_transcript: str, pred: TransactionExtraction
+) -> dict:
+    """Compares AI transcript and extracted fields against one gold-standard row."""
+    gold_text = normalize_text(row.get("transcription", ""))
+    pred_text = normalize_text(ai_transcript)
+    wer = jiwer.wer(gold_text, pred_text) if gold_text else None
+    asr_acc = round((1.0 - wer) * 100, 2) if wer is not None else None
+
+    gold_item = normalize_text(row.get("item_name", ""))
+    pred_item = normalize_text(pred.item_name)
+    item_exact = int(gold_item == pred_item) if gold_item else None
+    item_fuzzy = round(fuzz.ratio(gold_item, pred_item), 2) if gold_item else None
+
+    return {
+        "wer": round(wer, 4) if wer is not None else None,
+        "asr_accuracy_pct": asr_acc,
+        "item_exact_match": item_exact,
+        "item_fuzzy_pct": item_fuzzy,
+        "qty_match": numbers_match(pred.quantity, parse_number(row.get("quantity"))),
+        "price_match": numbers_match(pred.price, parse_number(row.get("price"))),
+        "total_match": numbers_match(
+            pred.total_price, parse_number(row.get("total_price"))
+        ),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 6. Per-Segment Runner, Saving & Summary Printing
+# ---------------------------------------------------------------------------
+def process_segment(
+    row: pd.Series, asr_model, llm_client: OpenAI, config: dict
+) -> Optional[dict]:
+    """Runs timing, memory tracking, ASR, LLM extraction, and scoring for one row."""
+    segment_id = str(row.iloc[0]).strip()
+    audio_path = find_audio_file(
+        config["audio_dir"], segment_id, config["audio_extensions"]
+    )
+    if audio_path is None:
+        print(f"[SKIP] Audio not found for: {segment_id}")
+        return None
+
+    tracemalloc.start()
+    start_time = time.perf_counter()
+
+    whisper_transcript = transcribe_audio(asr_model, audio_path)
+    prediction, raw_llm_json = extract_transaction(
+        llm_client, config["llm_model"], whisper_transcript
+    )
+
+    latency_sec = round(time.perf_counter() - start_time, 3)
     _, peak_bytes = tracemalloc.get_traced_memory()
     tracemalloc.stop()
+    peak_ram_mb = round(peak_bytes / (1024 * 1024), 2)
 
-    # Step C: Compare AI vs. Human Gold Standard 
-    gold_text = clean_for_comparison(row["transcription"])
-    pred_text = clean_for_comparison(ai_transcript)
-    wer = jiwer.wer(gold_text, pred_text) if gold_text else 0.0
-    asr_acc_pct = round(max(0.0, (1.0 - wer) * 100), 1)
+    scores = evaluate_prediction(row, whisper_transcript, prediction)
 
-    gold_item = clean_for_comparison(row["item_name"])
-    pred_item = clean_for_comparison(ai_fields.item_name)
-    item_match = int(gold_item == pred_item)
-    item_similarity = round(fuzz.ratio(gold_item, pred_item), 1)
+    return {
+        "segment_id": segment_id,
+        "gold_transcript": row.get("transcription", ""),
+        "whisper_raw_output": whisper_transcript,
+        "llm_confirmation_text": prediction.confirmation_text,
+        "llm_raw_json": raw_llm_json,
+        "gold_item": row.get("item_name", ""),
+        "pred_item": prediction.item_name,
+        "gold_qty": row.get("quantity", ""),
+        "pred_qty": prediction.quantity,
+        "gold_price": row.get("price", ""),
+        "pred_price": prediction.price,
+        "gold_total": row.get("total_price", ""),
+        "pred_total": prediction.total_price,
+        "latency_sec": latency_sec,
+        "peak_ram_mb": peak_ram_mb,
+        **scores,
+    }
 
-    gold_qty = float(row["quantity"])
-    qty_match = int(abs(gold_qty - ai_fields.quantity) < 0.01)
 
-    gold_price = float(str(row["price"]).replace(",", ""))
-    price_match = int(abs(gold_price - ai_fields.price) < 0.01)
+def save_and_print_summary(
+    results: list, output_excel: Path, output_csv: Path
+) -> None:
+    """Writes per-segment results to Excel and CSV, then prints average metrics."""
+    if not results:
+        print("No segments were processed.")
+        return
 
-    raw_total = str(row["total_price"]).strip()
-    if raw_total == "?" or pd.isna(row["total_price"]):
-        total_match = None
-    else:
-        gold_total = float(raw_total.replace(",", ""))
-        total_match = int(abs(gold_total - ai_fields.total_price) < 0.01)
+    df_out = pd.DataFrame(results)
+    df_out.to_excel(output_excel, index=False)
+    df_out.to_csv(output_csv, index=False)
+    print(f"\nSaved Excel results to: {output_excel}")
+    print(f"Saved CSV results to  : {output_csv}")
 
-    results.append({
-        "audio_file": seg_name,
-        "asr_latency_ms": round(asr_ms, 1),
-        "llm_latency_ms": round(llm_ms, 1),
-        "total_latency_ms": round(asr_ms + llm_ms, 1),
-        "peak_ram_mb": round(peak_bytes / (1024 * 1024), 2),
-        "human_transcript": row["transcription"],
-        "ai_transcript": ai_transcript,
-        "asr_wer": round(wer, 3),
-        "asr_accuracy_pct": asr_acc_pct,
-        "human_item": row["item_name"],
-        "ai_item": ai_fields.item_name,
-        "item_exact_match": item_match,
-        "item_fuzzy_pct": item_similarity,
-        "human_qty": gold_qty,
-        "ai_qty": ai_fields.quantity,
-        "qty_match": qty_match,
-        "human_price": gold_price,
-        "ai_price": ai_fields.price,
-        "price_match": price_match,
-        "human_total": raw_total,
-        "ai_total": ai_fields.total_price,
-        "total_match": total_match,
-    })
+    print("\n--- Summary Scorecard (Averages) ---")
+    for col in [
+        "asr_accuracy_pct",
+        "item_exact_match",
+        "item_fuzzy_pct",
+        "qty_match",
+        "price_match",
+        "total_match",
+        "latency_sec",
+        "peak_ram_mb",
+    ]:
+        if col in df_out.columns:
+            print(f"{col:20s}: {df_out[col].mean(skipna=True):.3f}")
 
-# ==========================================
-# 5. SAVE RESULTS & PRINT SUMMARY SCORECARD
-# ==========================================
-out_df = pd.DataFrame(results)
-out_df.to_csv(OUTPUT_CSV, index=False)
 
-print("\n================ P1 SUMMARY SCORECARD ================")
-print(f"Segments Evaluated      : {len(out_df)}")
-print(f"Avg ASR Accuracy        : {out_df['asr_accuracy_pct'].mean():.1f}%")
-print(f"Item Name Exact Match   : {out_df['item_exact_match'].mean() * 100:.1f}%")
-print(f"Quantity Accuracy       : {out_df['qty_match'].mean() * 100:.1f}%")
-print(f"Unit Price Accuracy     : {out_df['price_match'].mean() * 100:.1f}%")
-print(f"Total Price Accuracy    : {out_df['total_match'].dropna().mean() * 100:.1f}%")
-print(f"Avg Total Latency       : {out_df['total_latency_ms'].mean():.1f} ms")
-print(f"Saved full table to     : {OUTPUT_CSV}")
+def main() -> None:
+    """Orchestrates the full evaluation pipeline from config to saved scorecard."""
+    config = get_config()
+    df_gold = load_gold_standard(config["csv_path"])
+    asr_model, llm_client = init_models(config["whisper_model"])
+
+    results = []
+    for _, row in df_gold.iterrows():
+        record = process_segment(row, asr_model, llm_client, config)
+        if record is not None:
+            results.append(record)
+
+    save_and_print_summary(results, config["output_excel"], config["output_csv"])
+
+
+if __name__ == "__main__":
+    main()
